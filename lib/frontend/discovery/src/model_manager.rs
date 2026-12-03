@@ -3252,7 +3252,7 @@ mod tests {
                             Some(role),
                             metric_type,
                             Some("lora-chooser-role".into()),
-                            false,
+                            0,
                         )
                         .await
                         .unwrap();
