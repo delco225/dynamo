@@ -18,6 +18,11 @@ use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::worker_selection::WorkerSelectionPolicyFactory;
 use dynamo_kv_router::services::selection::{SelectionService, SelectionServiceBuilder};
+use dynamo_model_card::local_model::runtime_config::{
+    DIRECT_KV_EVENTS_ENGINE_OWNED_MM_IDENTITY_RUNTIME_KEY,
+    DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
+    DIRECT_KV_EVENTS_MM_REQUEST_CACHE_SCOPE_RUNTIME_KEY,
+};
 use dynamo_router_protocol::identity::{DEFAULT_ROUTING_GROUP, RoutingPartitionId};
 use dynamo_router_protocol::worker::DEFAULT_MAX_BATCHED_TOKENS;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
@@ -512,17 +517,23 @@ pub(crate) fn worker_request_from_runtime_config(
                 .collect()
         })
         .unwrap_or_default();
-    let idempotent_stores = config
-        .runtime_data
-        .get(dynamo_model_card::local_model::runtime_config::DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY)
-        .and_then(serde_json::Value::as_bool);
+    let direct_flag = |key: &str| {
+        config
+            .runtime_data
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+    };
     WorkerRequest {
         worker_id,
         model_name: key.model_name.clone(),
         routing_group: key.routing_group.clone(),
         endpoint: Some(format!("dyn://{worker_id}")),
         kv_events_endpoints,
-        idempotent_stores,
+        idempotent_stores: direct_flag(DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY),
+        engine_owned_mm_identity: direct_flag(
+            DIRECT_KV_EVENTS_ENGINE_OWNED_MM_IDENTITY_RUNTIME_KEY,
+        ),
+        mm_request_cache_scope: direct_flag(DIRECT_KV_EVENTS_MM_REQUEST_CACHE_SCOPE_RUNTIME_KEY),
         block_size: Some(block_size),
         data_parallel_start_rank: Some(dp_start),
         data_parallel_size: Some(dp_size),
@@ -694,6 +705,18 @@ mod tests {
         );
         let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
         assert_eq!(request.idempotent_stores, Some(true));
+        assert_eq!(request.engine_owned_mm_identity, None);
+        assert_eq!(request.mm_request_cache_scope, None);
+
+        for key in [
+            DIRECT_KV_EVENTS_ENGINE_OWNED_MM_IDENTITY_RUNTIME_KEY,
+            DIRECT_KV_EVENTS_MM_REQUEST_CACHE_SCOPE_RUNTIME_KEY,
+        ] {
+            config.runtime_data.insert(key.to_string(), true.into());
+        }
+        let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        assert_eq!(request.engine_owned_mm_identity, Some(true));
+        assert_eq!(request.mm_request_cache_scope, Some(true));
     }
 
     #[test]

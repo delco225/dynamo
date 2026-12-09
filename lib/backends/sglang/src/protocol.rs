@@ -182,6 +182,9 @@ pub(crate) fn build_generate_request(
         image_data,
         video_data,
         audio_data,
+        cache_salt: request_cache_salt(request).map(|salt| pb::StringOrList {
+            value: Some(pb::string_or_list::Value::One(salt.to_string())),
+        }),
         priority: routing.and_then(|routing| routing.priority).map(i64::from),
         require_reasoning: Some(request.require_reasoning),
         lora_path: routing
@@ -203,6 +206,25 @@ pub(crate) fn build_generate_request(
         generate,
         disaggregated.as_ref().map(disaggregated_params_to_json),
     ))
+}
+
+/// The request's cache namespace: the router's, else the one the request
+/// carries in `extra_args.nvext`, as `dynamo.sglang` forwards it.
+fn request_cache_salt(request: &PreprocessedRequest) -> Option<&str> {
+    request
+        .routing
+        .as_ref()
+        .and_then(|routing| routing.cache_namespace.as_deref())
+        .filter(|salt| !salt.is_empty())
+        .or_else(|| {
+            request
+                .extra_args
+                .as_ref()?
+                .get("nvext")?
+                .get("cache_salt")?
+                .as_str()
+                .filter(|salt| !salt.is_empty())
+        })
 }
 
 /// The request's image, video and audio items, one list per modality. SGLang

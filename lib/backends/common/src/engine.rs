@@ -34,6 +34,7 @@ pub use dynamo_frontend_protocols::worker::preprocessor::{
 pub use dynamo_frontend_protocols::worker::{
     FinishReason, GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
 };
+pub use dynamo_kv_indexer::host::{ExplicitIdentityMap, IndexerIdentitySpec};
 pub use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails, StopReason};
 pub use dynamo_runtime::engine::AsyncEngineContext;
 
@@ -161,6 +162,9 @@ pub struct LlmRegistration {
     pub bootstrap_host: Option<String>,
     /// Bootstrap port for disaggregated KV transfer. See `bootstrap_host`.
     pub bootstrap_port: Option<u16>,
+    /// Published as `ModelDeploymentCard::indexer_identity`; `None` keeps the
+    /// default cache semantics.
+    pub indexer_identity: Option<IndexerIdentitySpec>,
 }
 
 /// Registration metadata returned by an engine's `start()`.
@@ -543,6 +547,10 @@ pub enum KvEventSource {
         heartbeat_timeout: Option<std::time::Duration>,
         /// Skip store refcounting; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
         idempotent_stores: bool,
+        /// Wide-pad multimodal identities; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
+        engine_owned_mm_identity: bool,
+        /// Routing-label span translation; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
+        mm_request_cache_scope: bool,
     },
     Push {
         on_ready: OnPublisherReady,

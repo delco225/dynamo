@@ -12,9 +12,9 @@ use async_trait::async_trait;
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
-    AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
-    KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
-    PreprocessedRequest, WorkerConfig, usage,
+    AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, ExplicitIdentityMap,
+    GenerateContext, IndexerIdentitySpec, KvEventSource, LLMEngine, LLMEngineOutput,
+    LLMEngineOutputExt, LlmRegistration, ModelInput, PreprocessedRequest, WorkerConfig, usage,
 };
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
@@ -53,6 +53,9 @@ struct StartedState {
     listeners: NodeListeners,
     kv_event_sources: Vec<DiscoveredKvEventSource>,
     combined_token_limit: Option<u32>,
+    /// KV events echo routing labels, so requests send them and the router
+    /// translates every block to a canonical ID.
+    mm_request_cache_scope: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +63,22 @@ struct DiscoveredKvEventSource {
     endpoint: String,
     topic: String,
     dp_rank: u32,
+}
+
+impl DiscoveredKvEventSource {
+    fn zmq(&self, mm_request_cache_scope: bool) -> KvEventSource {
+        KvEventSource::Zmq {
+            heartbeat_timeout: None,
+            endpoint: self.endpoint.clone(),
+            topic: self.topic.clone(),
+            dp_rank: self.dp_rank,
+            image_token_id: None,
+            idempotent_stores: true,
+            // Every SGLang build with the Rust gRPC server uses wide pad values.
+            engine_owned_mm_identity: true,
+            mm_request_cache_scope,
+        }
+    }
 }
 
 /// Default for [`SglangEngineOptions::native_http_max_event_bytes`].
@@ -349,12 +368,14 @@ impl LLMEngine for SglangEngine {
         .await?;
         let infos: Vec<_> = started.iter().map(|(_, info)| info).collect();
         let node = NodeInfo::from_listeners(table, &infos, mode)?;
+        let mm_request_cache_scope = node.engine.supports_mm_routing_labels;
 
         let mut config = build_engine_config(
             &node,
             mode,
             self.bootstrap_host.clone(),
             node.bootstrap_ports[0],
+            mm_request_cache_scope,
         )?;
         // Before native HTTP readiness, which may spend the rest of the
         // startup deadline: the worker group's DNS lookup needs some of it.
@@ -402,6 +423,7 @@ impl LLMEngine for SglangEngine {
                 listeners,
                 kv_event_sources,
                 combined_token_limit,
+                mm_request_cache_scope,
             })
             .map_err(|_| client::engine_shutdown("sglang sidecar already started"))?;
         tracing::info!(
@@ -413,6 +435,7 @@ impl LLMEngine for SglangEngine {
             bootstrap_ports = ?node.bootstrap_ports,
             connections = connection_count,
             kv_event_sources = kv_event_source_count,
+            mm_request_cache_scope,
             "sglang sidecar started"
         );
         let (stop, lost) = (self.cancel.child_token(), self.lost.clone());
@@ -626,14 +649,7 @@ impl LLMEngine for SglangEngine {
         Ok(state
             .kv_event_sources
             .iter()
-            .map(|source| KvEventSource::Zmq {
-                heartbeat_timeout: None,
-                endpoint: source.endpoint.clone(),
-                topic: source.topic.clone(),
-                dp_rank: source.dp_rank,
-                image_token_id: None,
-                idempotent_stores: true,
-            })
+            .map(|source| source.zmq(state.mm_request_cache_scope))
             .collect())
     }
 }
@@ -792,6 +808,22 @@ async fn discover_kv_event_sources(
     Ok(sources)
 }
 
+/// The model-card identity of a worker whose KV events get canonical block
+/// IDs; must match what `dynamo.sglang` registers (`register.py`).
+fn canonical_block_id_identity(model_source: &str) -> Result<IndexerIdentitySpec, DynamoError> {
+    let semantics = ExplicitIdentityMap::new(
+        [
+            ("model_source", model_source),
+            ("kv_event_block_id_scheme", "dynamo-canonical-v1"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect(),
+    )
+    .map_err(|error| client::invalid_argument(format!("SGLang indexer identity: {error}")))?;
+    Ok(IndexerIdentitySpec::new(Some(semantics), None))
+}
+
 /// Context length minus the speculative draft-token reserve, which SGLang
 /// counts against the context once `max_new_tokens` is set. `None` when the
 /// reserve is unknown.
@@ -844,6 +876,7 @@ fn build_engine_config(
     mode: DisaggregationMode,
     bootstrap_host: Option<String>,
     bootstrap_port: Option<u16>,
+    mm_request_cache_scope: bool,
 ) -> Result<EngineConfig, DynamoError> {
     let discovery = &node.engine;
     let page_size = discovery.page_size;
@@ -911,6 +944,9 @@ fn build_engine_config(
             bootstrap_port: (mode.is_prefill() && node.global_dp_size <= 1)
                 .then_some(bootstrap_port)
                 .flatten(),
+            indexer_identity: mm_request_cache_scope
+                .then(|| canonical_block_id_identity(&discovery.model_path))
+                .transpose()?,
         }),
     })
 }
@@ -930,9 +966,10 @@ mod tests {
 
     use super::{
         BootstrapHostFallback, DisaggregationMode, DiscoveredKvEventSource, EngineConfig,
-        EngineInfo, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY, combined_token_limit,
-        discovery_bootstrap_port, lacks_draft_reserve, omitted_max_tokens_default,
-        resolve_bootstrap_host, resolve_bootstrap_host_with_local, sglang_eagle_enabled,
+        EngineInfo, KvEventSource, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY,
+        combined_token_limit, discovery_bootstrap_port, lacks_draft_reserve,
+        omitted_max_tokens_default, resolve_bootstrap_host, resolve_bootstrap_host_with_local,
+        sglang_eagle_enabled,
     };
     use crate::discovery;
     use crate::node::node_of;
@@ -950,6 +987,7 @@ mod tests {
             mode,
             bootstrap_host,
             bootstrap_port,
+            false,
         )
     }
 
@@ -1242,6 +1280,7 @@ mod tests {
             DisaggregationMode::Prefill,
             Some("prefill.example".into()),
             node.bootstrap_ports[0],
+            false,
         )
         .unwrap();
         let llm = config.llm.unwrap();
@@ -1750,6 +1789,56 @@ mod tests {
         // The option field for a typed caller, and the flag for the sidecar's operator.
         assert!(message.contains("set `bootstrap_host`"), "{message}");
         assert!(message.contains("`--bootstrap-host`"), "{message}");
+    }
+
+    #[test]
+    fn scoped_kv_events_register_canonical_block_ids() {
+        let info = discovery(|_| {});
+        let node = node_of(std::slice::from_ref(&info), DisaggregationMode::Aggregated).unwrap();
+        let identity = |scoped| {
+            super::build_engine_config(&node, DisaggregationMode::Aggregated, None, None, scoped)
+                .unwrap()
+                .llm
+                .unwrap()
+                .indexer_identity
+        };
+        assert_eq!(identity(false), None);
+        let identity = identity(true).unwrap();
+        let semantics = identity.semantics().unwrap().entries();
+        assert_eq!(
+            semantics
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("kv_event_block_id_scheme", "dynamo-canonical-v1"),
+                ("model_source", "model"),
+            ]
+        );
+        assert!(identity.routing_scope().is_none());
+    }
+
+    #[test]
+    fn kv_event_sources_carry_wide_pad_identity_and_span_translation() {
+        let source = DiscoveredKvEventSource {
+            endpoint: "tcp://127.0.0.1:5557".into(),
+            topic: "kv".into(),
+            dp_rank: 1,
+        };
+        for scoped in [false, true] {
+            let KvEventSource::Zmq {
+                engine_owned_mm_identity,
+                mm_request_cache_scope,
+                idempotent_stores,
+                dp_rank,
+                ..
+            } = source.zmq(scoped)
+            else {
+                panic!("SGLang publishes over ZMQ");
+            };
+            assert!(engine_owned_mm_identity && idempotent_stores);
+            assert_eq!((mm_request_cache_scope, dp_rank), (scoped, 1));
+        }
     }
 
     #[test]

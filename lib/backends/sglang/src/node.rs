@@ -142,6 +142,8 @@ impl NodeInfo {
         engine.max_total_num_tokens = min_present(infos, |info| info.max_total_num_tokens);
         engine.native_offloading_capacity =
             min_present(infos, |info| info.native_offloading_capacity);
+        engine.supports_mm_routing_labels =
+            infos.iter().all(|info| info.supports_mm_routing_labels);
         let bootstrap_ports = if mode.is_prefill() {
             infos
                 .iter()

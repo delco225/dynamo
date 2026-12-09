@@ -132,6 +132,8 @@ pub(crate) struct EngineInfo {
     pub native_offloading_capacity: Option<u64>,
     /// The engine's KV-event publishers, authoritative even when empty.
     pub kv_events: Result<NodeMetadata, DynamoError>,
+    /// Whether SGLang honors `GenerateRequest.mm_routing_labels`.
+    pub supports_mm_routing_labels: bool,
 }
 
 pub(crate) fn disaggregation_mode(mode: &str) -> Result<DisaggregationMode, DynamoError> {
@@ -284,6 +286,9 @@ pub(crate) fn engine_info(discovery: Discovery) -> Result<EngineInfo, DynamoErro
             &model_info.architectures,
         ),
         kv_events: kv_events(&deployment),
+        // sglang-api-types 0.1.1 can neither send the labels nor report
+        // their support.
+        supports_mm_routing_labels: false,
     })
 }
 

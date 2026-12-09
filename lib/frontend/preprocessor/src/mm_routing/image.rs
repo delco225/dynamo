@@ -363,6 +363,65 @@ pub fn resolve_exact_routing_image_token_id(
     resolve_routing_tokens(model_id, model_dir, Some(&counter)).exact_routing_image_token_id(true)
 }
 
+/// Longest wait for a model's configuration before exact MM routing is off.
+pub const MODEL_CONFIG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn model_config_fetch_deadline(
+    now: tokio::time::Instant,
+    startup_deadline: tokio::time::Instant,
+) -> tokio::time::Instant {
+    now.checked_add(MODEL_CONFIG_FETCH_TIMEOUT)
+        .map_or(startup_deadline, |deadline| deadline.min(startup_deadline))
+}
+
+/// [`resolve_exact_routing_image_token_id`] for a worker's model `source`, a
+/// local directory or a remote model fetched without weights. A worker calls
+/// it at startup, so the fetch ends by `startup_deadline`.
+pub async fn fetch_exact_routing_image_token_id(
+    source: &str,
+    startup_deadline: tokio::time::Instant,
+) -> Option<TokenIdType> {
+    use dynamo_model_card::local_model::LocalModel;
+    use std::path::PathBuf;
+
+    let source_path = PathBuf::from(source);
+    let model_dir = if source_path.is_dir() {
+        source_path
+    } else {
+        let fetch_deadline =
+            model_config_fetch_deadline(tokio::time::Instant::now(), startup_deadline);
+        let fetched = tokio::time::timeout_at(fetch_deadline, LocalModel::fetch(source, true))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("model configuration fetch timed out")));
+        match fetched {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(
+                    model = %source,
+                    fetch_timeout_secs = MODEL_CONFIG_FETCH_TIMEOUT.as_secs(),
+                    %error,
+                    "Unable to fetch model configuration; exact multimodal KV routing is disabled"
+                );
+                return None;
+            }
+        }
+    };
+    let image_token_id = resolve_exact_routing_image_token_id(source, &model_dir);
+    match image_token_id {
+        Some(image_token_id) => tracing::info!(
+            model = %source,
+            image_token_id,
+            "Resolved image placeholder token for multimodal KV routing"
+        ),
+        None => tracing::warn!(
+            model = %source,
+            model_dir = %model_dir.display(),
+            "Exact multimodal routing prerequisites are unavailable; source metadata will omit the image token"
+        ),
+    }
+    image_token_id
+}
+
 /// Read + parse a JSON file under `model_dir`. Warns on read or parse
 /// failure (missing files are silent — many models legitimately lack
 /// `tokenizer_config.json`). Returns `None` on any error.
@@ -448,6 +507,27 @@ mod tests {
             processor: Box::new(TestImageRoutingBackend { failing_width }),
             model_id: "test-image-counter".to_string(),
         }
+    }
+
+    #[test]
+    fn config_fetch_deadline_is_capped_independently_of_startup() {
+        let now = tokio::time::Instant::now();
+        let long_startup_deadline = now
+            .checked_add(std::time::Duration::from_secs(30 * 60))
+            .expect("test startup deadline");
+        assert_eq!(
+            model_config_fetch_deadline(now, long_startup_deadline),
+            now.checked_add(MODEL_CONFIG_FETCH_TIMEOUT)
+                .expect("test config fetch deadline")
+        );
+
+        let short_startup_deadline = now
+            .checked_add(std::time::Duration::from_secs(5))
+            .expect("test startup deadline");
+        assert_eq!(
+            model_config_fetch_deadline(now, short_startup_deadline),
+            short_startup_deadline
+        );
     }
 
     #[test]

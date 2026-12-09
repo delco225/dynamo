@@ -2334,6 +2334,7 @@ pub(crate) async fn build_local_model(
         .media_decoder(config.media_decoder.clone())
         .media_fetcher(config.media_fetcher.clone())
         .tensor_model_config(tensor_model_config)
+        .indexer_identity(llm.indexer_identity)
         .runtime_config(rt_cfg);
 
     // Resolve model_name to a local path. Empty string or a raw media engine
@@ -2790,6 +2791,35 @@ mod tests {
         assert!(local_model.card().media_decoder.is_some());
         assert!(local_model.card().media_fetcher.is_some());
         assert_eq!(local_model.card().aliases, ["media-alias"]);
+    }
+
+    #[tokio::test]
+    async fn build_local_model_carries_indexer_identity() {
+        let identity = crate::engine::IndexerIdentitySpec::new(
+            Some(
+                crate::engine::ExplicitIdentityMap::new(
+                    [(
+                        "kv_event_block_id_scheme".to_string(),
+                        "dynamo-canonical-v1".to_string(),
+                    )]
+                    .into(),
+                )
+                .unwrap(),
+            ),
+            None,
+        );
+        let engine_config = EngineConfig {
+            model: "identity-test".to_string(),
+            llm: Some(crate::engine::LlmRegistration {
+                indexer_identity: Some(identity.clone()),
+                ..Default::default()
+            }),
+            ..EngineConfig::default()
+        };
+        let local_model = build_local_model(&WorkerConfig::default(), &engine_config, true, None)
+            .await
+            .expect("name-only model with an indexer identity must build");
+        assert_eq!(local_model.card().indexer_identity, Some(identity));
     }
 
     /// A weights-free HF cache is enough to register: the engine loads weights itself.

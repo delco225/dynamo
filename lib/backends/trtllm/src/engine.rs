@@ -829,6 +829,8 @@ pub(crate) fn to_kv_event_source(
             client::protocol_error("GetKvEventSources omitted data_parallel_rank")
         })?,
         idempotent_stores: false,
+        engine_owned_mm_identity: false,
+        mm_request_cache_scope: false,
     })
 }
 
