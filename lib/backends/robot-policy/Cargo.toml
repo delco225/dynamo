@@ -18,14 +18,13 @@ ignored = ["prost"]
 [dependencies]
 async-stream.workspace = true
 async-trait.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 dynamo-backend-common.workspace = true
 dynamo-runtime.workspace = true
 futures.workspace = true
 prost.workspace = true
-rmp.workspace = true
 rmp-serde.workspace = true
-serde.workspace = true
 serde_bytes.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

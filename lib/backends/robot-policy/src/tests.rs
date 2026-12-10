@@ -475,3 +475,49 @@ fn rejects_malformed_and_unknown_envelopes() {
         assert_eq!(reply.code, Some(1007));
     }
 }
+
+#[tokio::test]
+async fn unary_prediction_checks_handshake_and_preserves_session_and_tick() {
+    let server = spawn_server(b"metadata", 1).await;
+    let replica = started_replica(&server).await;
+    let run = |frame, fingerprint, owner_generation| {
+        let observation = dynamo_backend_common::experimental::actions::PolicyObservation::decode(
+            frame,
+            "open-socket",
+            17,
+        )
+        .unwrap();
+        replica.policy_operation(PolicyOperation::Predict {
+            observation,
+            fingerprint,
+            owner_generation,
+        })
+    };
+    let digest = *blake3::hash(b"metadata").as_bytes();
+    let PolicyReply::Prediction(error) = run(stock("observe"), [0; 32], None).await.unwrap() else {
+        panic!("expected prediction")
+    };
+    assert_eq!(error.kind, ActionFrameKind::Text);
+    let PolicyReply::Prediction(error) =
+        run(tagged("old", None, "observe"), digest, Some(Uuid::new_v4()))
+            .await
+            .unwrap()
+    else {
+        panic!("expected prediction")
+    };
+    assert_eq!(error.code, Some(1012));
+    assert!(server.last_obs.lock().unwrap().is_none());
+    let PolicyReply::Prediction(reply) = run(stock("observe"), digest, None).await.unwrap() else {
+        panic!("expected prediction")
+    };
+    assert_eq!(reply.kind, ActionFrameKind::Binary);
+    let received = server.last_obs.lock().unwrap().take().unwrap();
+    assert_eq!(
+        (
+            received.robot.as_str(),
+            received.episode.as_str(),
+            received.tick
+        ),
+        ("open-socket", "open-socket", 17)
+    );
+}

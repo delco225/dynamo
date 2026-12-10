@@ -57,7 +57,9 @@ use crate::adapter::EngineAdapter;
 use crate::disagg::DisaggregationMode;
 use crate::engine::{EngineConfig, KvEventSource};
 use crate::error::{BackendError, DynamoError, ErrorType};
-use crate::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use crate::experimental::actions::{
+    ActionEngine, ActionFrame, ActionResponse, PolicyOperation, PolicyReply,
+};
 use crate::worker::{
     EngineKind, WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
     validate_llm_model_input,
@@ -233,6 +235,34 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
 }
 
 #[async_trait]
+impl StreamingDispatch<PolicyOperation, Annotated<PolicyReply>> for DirectDispatch {
+    async fn generate(
+        &self,
+        request: SingleIn<AddressedRequest<PolicyOperation>>,
+    ) -> Result<ManyOut<Annotated<PolicyReply>>, Error> {
+        let (addressed, context) = request.transfer(());
+        let (op, _, instance) = addressed.into_parts();
+        let engine = instance
+            .and_then(|instance| self.actions.read().get(&instance.id()).cloned())
+            .ok_or_else(|| error(ErrorType::CannotConnect, "policy scheduler is not serving"))?;
+        let frame = engine.policy_operation(op).await?;
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::iter([Annotated::from_data(frame)])),
+            context.context(),
+        ))
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        _: Instance,
+        _: String,
+        _: ManyIn<PolicyOperation>,
+    ) -> Result<ManyOut<Annotated<PolicyReply>>, Error> {
+        Err(crate::error::invalid_argument("policy operations are unary").into())
+    }
+}
+
+#[async_trait]
 impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
     async fn generate(
         &self,
@@ -354,6 +384,9 @@ async fn serve_engines(
     drt.register_direct_dispatch::<PreprocessedRequest, Annotated<LLMEngineOutput>>(
         dispatch.clone(),
     )
+    .and_then(|()| {
+        drt.register_direct_dispatch::<PolicyOperation, Annotated<PolicyReply>>(dispatch.clone())
+    })
     .and_then(|()| drt.register_direct_dispatch::<ActionFrame, ActionResponse>(dispatch.clone()))
     .map_err(|register_error| {
         error(

@@ -5,90 +5,39 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dynamo_backend_common::experimental::actions::{ActionFrame, ActionFrameKind};
-use rmp::Marker;
-use serde::Deserialize;
+use dynamo_backend_common::experimental::actions::{ActionFrame, PolicyObservation};
 
 use crate::{Client, wire::Observation};
 
-const UNSUPPORTED_DATA: u16 = 1003;
-const INVALID_PAYLOAD: u16 = 1007;
 const INTERNAL_ERROR: u16 = 1011;
-
-// MessagePack structs deserialize from arrays in declaration order. Borrow the image bytes
-// from the WebSocket frame so decoding a tagged observation does not copy its cameras. The
-// gRPC encode then copies an observation once, tagged or stock.
-#[derive(Deserialize)]
-struct Envelope<'a> {
-    version: &'a str,
-    request_id: &'a str,
-    robot: &'a str,
-    episode: &'a str,
-    tick: u64,
-    remaining_ms: Option<u32>,
-    #[serde(borrow, with = "serde_bytes")]
-    observation: &'a [u8],
-    #[serde(default)]
-    client_rtt_ms: Option<u32>,
-    #[serde(default)]
-    replan_interval_ms: Option<u32>,
-}
 
 pub(super) struct PolicyRequest {
     observation: Observation,
     pub tagged: bool,
 }
 
-impl PolicyRequest {
-    pub fn decode(frame: ActionFrame, session: &str, tick: u64) -> Result<Self, ActionFrame> {
-        match frame.kind {
-            ActionFrameKind::Close => return Err(frame),
-            ActionFrameKind::Text => return Err(close(UNSUPPORTED_DATA, "expected MessagePack")),
-            ActionFrameKind::Binary => {}
+impl From<PolicyObservation> for PolicyRequest {
+    fn from(input: PolicyObservation) -> Self {
+        Self {
+            tagged: input.tagged,
+            observation: Observation {
+                request_id: input.request_id,
+                robot: input.robot,
+                episode: input.episode,
+                tick: input.tick,
+                remaining_ms: input.remaining_ms,
+                observation: input.observation,
+                client_rtt_ms: input.client_rtt_ms,
+                replan_interval_ms: input.replan_interval_ms,
+            },
         }
-        let marker = frame.data.first().copied().map(Marker::from_u8);
-        let tagged = match marker {
-            Some(Marker::FixArray(_) | Marker::Array16 | Marker::Array32) => true,
-            Some(Marker::FixMap(_) | Marker::Map16 | Marker::Map32) => false,
-            _ => {
-                return Err(close(
-                    INVALID_PAYLOAD,
-                    "expected an observation map or predict/1 array",
-                ));
-            }
-        };
-        let observation = if tagged {
-            let envelope: Envelope = rmp_serde::from_slice(&frame.data)
-                .map_err(|_| close(INVALID_PAYLOAD, "invalid predict/1 envelope"))?;
-            if envelope.version != "predict/1" {
-                return Err(close(INVALID_PAYLOAD, "unknown observation envelope"));
-            }
-            Observation {
-                request_id: envelope.request_id.into(),
-                robot: envelope.robot.into(),
-                episode: envelope.episode.into(),
-                tick: envelope.tick,
-                remaining_ms: envelope.remaining_ms,
-                observation: frame.data.slice_ref(envelope.observation),
-                client_rtt_ms: envelope.client_rtt_ms,
-                replan_interval_ms: envelope.replan_interval_ms,
-            }
-        } else {
-            Observation {
-                request_id: tick.to_string(),
-                robot: session.into(),
-                episode: session.into(),
-                tick,
-                remaining_ms: None,
-                observation: frame.data,
-                client_rtt_ms: None,
-                replan_interval_ms: None,
-            }
-        };
-        Ok(Self {
-            observation,
-            tagged,
-        })
+    }
+}
+
+impl PolicyRequest {
+    #[cfg(test)]
+    pub fn decode(frame: ActionFrame, session: &str, tick: u64) -> Result<Self, ActionFrame> {
+        PolicyObservation::decode(frame, session, tick).map(Self::from)
     }
 
     /// `unbudgeted` bounds a request that carries no `remaining_ms`, which includes every

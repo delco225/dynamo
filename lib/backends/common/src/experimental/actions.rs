@@ -9,9 +9,14 @@ use std::sync::{Arc, atomic::AtomicU64};
 use async_trait::async_trait;
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 
-pub use dynamo_frontend_protocols::types::experimental::actions::{
+pub use dynamo_frontend_protocols::experimental::actions::{
     ActionFrame, ActionFrameKind, ActionResponse,
 };
+
+pub use dynamo_frontend_protocols::experimental::policy::{
+    PolicyObservation, PolicyOperation, PolicyReply, policy_replies,
+};
+pub use dynamo_model_card::local_model::runtime_config::OPENPI_PREDICTION_CONTRACT;
 
 use crate::engine::EngineConfig;
 use crate::error::DynamoError;
@@ -60,6 +65,13 @@ pub trait ActionEngine: Send + Sync + 'static {
         &self,
         frames: ManyIn<ActionFrame>,
     ) -> Result<ManyOut<ActionResponse>, DynamoError>;
+
+    /// Handle a unary operation when the model card advertises policy prediction routing.
+    async fn policy_operation(&self, _: PolicyOperation) -> Result<PolicyReply, DynamoError> {
+        Err(crate::error::invalid_argument(
+            "engine does not serve unary policy operations",
+        ))
+    }
 
     /// Resolves once the engine can no longer serve. Default: never resolves. See
     /// [`LLMEngine::engine_lost`](crate::LLMEngine::engine_lost).

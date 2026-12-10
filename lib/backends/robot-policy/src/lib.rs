@@ -16,7 +16,10 @@ use dynamo_backend_common::{
     DynamoError, EngineConfig, EngineKind, ModelInput, WorkerConfig,
     direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec},
     error::{cannot_connect, engine_shutdown, invalid_argument},
-    experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
+    experimental::actions::{
+        ActionEngine, ActionFrame, ActionFrameKind, ActionResponse, OPENPI_PREDICTION_CONTRACT,
+        PolicyOperation, PolicyReply, policy_replies,
+    },
     transport::{GrpcEndpoint, lazy_channel},
 };
 use dynamo_runtime::{
@@ -25,7 +28,6 @@ use dynamo_runtime::{
 };
 use futures::{FutureExt, StreamExt};
 use openpi::PolicyRequest;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 use uuid::Uuid;
@@ -50,7 +52,6 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 // Sized for 1-16 MiB camera observation frames without stalling on default 64 KiB HTTP/2 windows.
 const HTTP2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 const HTTP2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
-const MAX_PENDING_PER_SESSION: usize = 4;
 /// WebSocket close code 1012, Service Restart.
 const REPLICA_STOPPED: u16 = 1012;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -91,7 +92,8 @@ struct PolicyReplica {
     client: Client,
     state: AtomicU8,
     model: RwLock<Option<String>>,
-    metadata: RwLock<Bytes>,
+    metadata: RwLock<(Bytes, [u8; 32])>,
+    generation: Uuid,
     estimated_finish_ms: Arc<AtomicU64>,
     closed: CancellationToken,
 }
@@ -103,7 +105,8 @@ impl PolicyReplica {
             client,
             state: AtomicU8::new(UNKNOWN),
             model: RwLock::new(None),
-            metadata: RwLock::new(Bytes::new()),
+            metadata: Default::default(),
+            generation: Uuid::new_v4(),
             estimated_finish_ms: Arc::new(AtomicU64::new(0)),
             closed: CancellationToken::new(),
         }
@@ -181,7 +184,13 @@ impl PolicyReplica {
             Ok(info) => {
                 self.estimated_finish_ms
                     .store(info.estimated_finish_ms, Ordering::Relaxed);
-                *self.metadata.write().unwrap() = info.metadata;
+                let mut metadata = self.metadata.write().unwrap();
+                if metadata.0 != info.metadata {
+                    *metadata = (
+                        info.metadata.clone(),
+                        *blake3::hash(&info.metadata).as_bytes(),
+                    );
+                }
                 self.observed(None);
                 Ok(())
             }
@@ -252,12 +261,49 @@ impl ActionEngine for PolicyReplica {
         self.observed(None);
         self.estimated_finish_ms
             .store(info.estimated_finish_ms, Ordering::Relaxed);
-        *self.metadata.write().unwrap() = info.metadata;
+        let fingerprint = blake3::hash(&info.metadata);
+        let contract = vec![info.model.clone(), fingerprint.to_hex().to_string()];
+        *self.metadata.write().unwrap() = (info.metadata, *fingerprint.as_bytes());
         *self.model.write().unwrap() = Some(info.model.clone());
         Ok(EngineConfig {
             model: info.model,
+            runtime_data: [(OPENPI_PREDICTION_CONTRACT.to_owned(), contract.into())].into(),
             ..Default::default()
         })
+    }
+
+    async fn policy_operation(&self, op: PolicyOperation) -> Result<PolicyReply, DynamoError> {
+        if self.closed.is_cancelled() {
+            return Err(engine_shutdown("policy replica stopped"));
+        }
+        let PolicyOperation::Predict {
+            observation,
+            fingerprint,
+            owner_generation,
+        } = op
+        else {
+            let metadata = self.metadata.read().unwrap();
+            return Ok(PolicyReply::Metadata {
+                data: metadata.0.clone(),
+                fingerprint: metadata.1,
+                generation: self.generation,
+            });
+        };
+        // Instance IDs follow the URL. A replacement at that URL cannot resume tagged episodes.
+        if owner_generation.is_some_and(|generation| generation != self.generation)
+            || self.metadata.read().unwrap().1 != fingerprint
+        {
+            let frame = if observation.tagged {
+                ActionFrame::close(Some(REPLICA_STOPPED), Some("policy session changed".into()))
+            } else {
+                ActionFrame::text("policy scheduler: incompatible handshake metadata")
+            };
+            return Ok(PolicyReply::Prediction(frame));
+        }
+        tokio::select! {
+            _ = self.closed.cancelled() => Err(engine_shutdown("policy replica stopped")),
+            frame = PolicyRequest::from(observation).predict(self.client.clone(), UNBUDGETED_PREDICT_TIMEOUT) => Ok(PolicyReply::Prediction(frame)),
+        }
     }
 
     async fn engine_lost(&self) -> DynamoError {
@@ -281,7 +327,7 @@ impl ActionEngine for PolicyReplica {
             return Err(engine_shutdown("policy replica stopped"));
         }
         let client = self.client.clone();
-        let metadata = self.metadata.read().unwrap().clone();
+        let metadata = self.metadata.read().unwrap().0.clone();
         let closed = self.closed.clone();
         let context = frames.context();
         let stop = context.clone();
@@ -293,41 +339,9 @@ impl ActionEngine for PolicyReplica {
         let session = Uuid::new_v4().to_string();
         let stream = async_stream::stream! {
             yield ActionResponse::from_data(ActionFrame::binary(metadata));
-            // Stock clients match replies to requests by order. Each stock frame, and a
-            // frame this engine rejects, takes a turn in arrival order and waits for the
-            // turn before it. The turn is taken while the frame is mapped, because the order
-            // in which the buffered futures are first polled is not specified. Tagged
-            // requests take no turn: they can return a busy or superseded status while an
-            // earlier forward is still running.
-            let mut last_turn: Option<oneshot::Receiver<()>> = None;
-            // Limit both outstanding observations and buffered replies per robot.
-            let replies = input.enumerate().map(|(index, frame)| {
-                let client = client.clone();
-                let client_close = frame.kind == ActionFrameKind::Close;
-                let request = PolicyRequest::decode(frame, &session, index as u64);
-                let turn = match &request {
-                    Ok(request) if request.tagged => None,
-                    // The client's own Close ends the session at once. The route forwards
-                    // nothing after it, so a turn would only keep earlier forwards running
-                    // for replies that are dropped.
-                    Err(_) if client_close => None,
-                    _ => {
-                        let (done, next) = oneshot::channel::<()>();
-                        Some((last_turn.replace(next), done))
-                    }
-                };
-                async move {
-                    // Dropping `_done` with this reply starts the next turn.
-                    let (before, _done) = turn.unzip();
-                    if let Some(before) = before.flatten() {
-                        let _ = before.await;
-                    }
-                    match request {
-                        Ok(request) => request.predict(client, UNBUDGETED_PREDICT_TIMEOUT).await,
-                        Err(close) => close,
-                    }
-                }
-            }).buffer_unordered(MAX_PENDING_PER_SESSION);
+            let replies = policy_replies(input, session, |observation| {
+                PolicyRequest::from(observation).predict(client.clone(), UNBUDGETED_PREDICT_TIMEOUT)
+            });
             // Built once per session. A new pair per reply would lock the replica's waiter list
             // twice and box `stopped` again.
             let cancelled = closed.cancelled();

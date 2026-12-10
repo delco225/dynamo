@@ -14,7 +14,10 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineSpec, instance_id_for_url,
     serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use dynamo_backend_common::experimental::actions::{
+    ActionEngine, ActionFrame, ActionResponse, OPENPI_PREDICTION_CONTRACT, PolicyOperation,
+    PolicyReply,
+};
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
     LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest,
@@ -964,7 +967,21 @@ impl ActionEngine for AdvisoryEchoPolicy {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
+            runtime_data: [(OPENPI_PREDICTION_CONTRACT.into(), "test-policy".into())].into(),
             ..EngineConfig::default()
+        })
+    }
+
+    async fn policy_operation(&self, op: PolicyOperation) -> Result<PolicyReply, DynamoError> {
+        Ok(match op {
+            PolicyOperation::Metadata => PolicyReply::Metadata {
+                data: bytes::Bytes::from_static(b"metadata"),
+                fingerprint: [0; 32],
+                generation: uuid::Uuid::nil(),
+            },
+            PolicyOperation::Predict { .. } => {
+                PolicyReply::Prediction(ActionFrame::binary(self.label.as_bytes()))
+            }
         })
     }
 
@@ -1102,29 +1119,45 @@ worker_selection:
     .await
     .expect("both action policies must register");
 
-    let pick_label = |manager: &Arc<ModelManager>| {
-        let manager = manager.clone();
-        async move {
-            let policy = manager.select_action_engine(None).unwrap();
-            let input = Context::new(RequestStream::new(Box::pin(futures::stream::empty())));
-            let mut stream = policy.generate(input).await.unwrap();
-            let hello = stream.next().await.unwrap().0.data.unwrap();
-            String::from_utf8(hello.data.to_vec()).unwrap()
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let policy = manager.select_action_engine(None).unwrap();
+        let frames = Context::new(RequestStream::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )));
+        let mut replies = policy.generate(frames).await.unwrap();
+        let handshake = replies.next().await.unwrap().0.data.unwrap();
+        assert_eq!(handshake.data.as_ref(), b"metadata");
+
+        // Reverse the estimates twice on the same connection. The tagged frame stays on B.
+        for (a, b, marker, expected) in [
+            (10, 300, 0x80, "A"),
+            (10, 300, 0x90, "B"),
+            (250, 15, 0x80, "B"),
+        ] {
+            load_a.store(a, Ordering::Relaxed);
+            load_b.store(b, Ordering::Relaxed);
+            let data = if marker == 0x90 {
+                rmp_serde::to_vec(&(
+                    "predict/1",
+                    "request",
+                    "robot",
+                    "episode",
+                    1u64,
+                    Some(100u32),
+                    bytes::Bytes::from_static(&[0x80]),
+                ))
+                .unwrap()
+            } else {
+                vec![marker]
+            };
+            tx.send(ActionFrame::binary(data)).await.unwrap();
+            let reply = replies.next().await.unwrap().0.data.unwrap();
+            assert_eq!(reply.data.as_ref(), expected.as_bytes());
         }
-    };
-
-    // B has lower estimated_finish_ms (15 vs 250).
-    for _ in 0..4 {
-        assert_eq!(pick_label(&manager).await, "B");
-    }
-
-    // Flip advisory load: A is now 10 ms, B is 300 ms.
-    load_a.store(10, Ordering::Relaxed);
-    load_b.store(300, Ordering::Relaxed);
-    for _ in 0..4 {
-        assert_eq!(pick_label(&manager).await, "A");
-    }
-
+    })
+    .await
+    .expect("predictions on the open session must finish");
     drt.shutdown();
 }
 
