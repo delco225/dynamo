@@ -421,6 +421,7 @@ mod tests {
                 in_flight,
                 generating: in_flight,
                 max_concurrency: Some(128),
+                active_prefill_tokens: None,
                 window,
             };
             signals.record_load(&pool.id, source, report);
