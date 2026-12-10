@@ -10,6 +10,7 @@ use dynamo_backend_common::{
     LLMEngine, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
+use dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY;
 use dynamo_sglang::{
     GrpcEndpoint, GrpcTransportConfig, SglangEngine, SglangEngineOptions,
     proto::sglang_service_server::SglangServiceServer,
@@ -400,11 +401,22 @@ async fn parity_with_live_engine() {
     let (live_version, live_info) = server_info(&live.endpoint).await;
     assert_eq!(mocker_info, live_info);
     // The mocker serves gRPC only; real SGLang also offers native HTTP generation.
+    assert_eq!(config.runtime_data["sglang_generate"], true);
+    let generate_info = &config.runtime_data[GENERATE_ENGINE_INFO_RUNTIME_KEY];
+    assert_eq!(
+        generate_info["skip_tokenizer_init"],
+        live_info["skip_tokenizer_init"]
+    );
+    assert_eq!(
+        generate_info["combined_token_limit"],
+        u64::from(context_length) - live_info["num_reserved_tokens"].as_u64().unwrap()
+    );
+    assert!(generate_info.get("preferred_sampling_params").is_some());
     let mut engine_registration = parity::registration(&config);
     engine_registration["runtime_data"]
         .as_array_mut()
         .unwrap()
-        .retain(|key| key != "sglang_generate");
+        .retain(|key| key != "sglang_generate" && key != GENERATE_ENGINE_INFO_RUNTIME_KEY);
     assert_eq!(parity::registration(&mocker_config), engine_registration);
     parity::assert_same(
         &parity::aggregated(
